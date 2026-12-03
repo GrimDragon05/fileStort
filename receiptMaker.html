@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Receipt to Excel</title>
+<style>
+:root{
+  --bg:#f3f5f7; --surface:#ffffff; --ink:#1b2430; --muted:#5d6b7a; --line:#d5dbe2;
+  --accent:#1f5fbf; --accent-ink:#ffffff; --bad:#b3261e; --bad-bg:#fdecea; --ok:#1d7a46;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#12171d; --surface:#1b222b; --ink:#e7ecf1; --muted:#98a5b3; --line:#2e3844;
+    --accent:#5b9bf0; --accent-ink:#0c1218; --bad:#ff8a80; --bad-bg:#3a1f1d; --ok:#5fd08c;}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+main{max-width:860px;margin:0 auto;padding:24px 16px 64px}
+h1{font-size:1.6rem;margin:0 0 4px}
+p.sub{margin:0 0 20px;color:var(--muted)}
+section{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+h2{font-size:1.05rem;margin:0 0 10px}
+textarea{width:100%;min-height:150px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:14px/1.4 ui-monospace,Menlo,Consolas,monospace;resize:vertical}
+button,.btn{font:inherit;padding:9px 14px;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.hint{color:var(--muted);font-size:.9rem}
+#status{font-size:.9rem;color:var(--muted)}
+.tablewrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:560px}
+th,td{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left}
+th{font-size:.85rem;color:var(--muted);font-weight:600}
+td input{width:100%;padding:6px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--ink);font:inherit;font-variant-numeric:tabular-nums}
+td input:hover{border-color:var(--line)}
+td input.num{text-align:right}
+td.amt{text-align:right;font-variant-numeric:tabular-nums;padding-right:10px}
+tr.flag{background:var(--bad-bg)}
+td.state{font-size:.85rem;white-space:nowrap}
+.state .bad{color:var(--bad);font-weight:600}
+.state .good{color:var(--ok)}
+td.del button{padding:2px 9px}
+tfoot td{font-weight:700;border-bottom:0;padding-top:10px}
+#checks{margin-top:12px;font-size:.95rem}
+#checks .bad{color:var(--bad);font-weight:600}
+#checks .good{color:var(--ok);font-weight:600}
+.empty{color:var(--muted);padding:12px 4px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Receipt to Excel</h1>
+  <p class="sub">Paste the receipt text once. The page splits it into items, checks the math, and exports an .xlsx file.</p>
+
+  <section>
+    <h2>1. Paste the receipt text</h2>
+    <textarea id="raw" placeholder="Copy all the text from your phone (Google Lens or Live Text) and paste it here. Everything runs in your browser; nothing is uploaded."></textarea>
+    <div class="row">
+      <button class="primary" id="parse">Read items</button>
+      <button id="clear">Clear</button>
+      <span id="status" role="status"></span>
+    </div>
+    <div class="row">
+      <label class="btn" for="photo">Or upload a photo (OCR)</label>
+      <input type="file" id="photo" accept="image/*" hidden>
+      <span class="hint">Photo OCR is less accurate than your phone's text copy. Pen marks over text cause errors.</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Check and edit</h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Item</th><th>Qty</th><th>Price</th><th style="text-align:right">Amount</th><th>Check</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+        <tfoot id="foot"></tfoot>
+      </table>
+      <div class="empty" id="empty">No items yet. Paste text above and press Read items.</div>
+    </div>
+    <div class="row"><button id="add">Add row</button></div>
+    <div id="checks"></div>
+  </section>
+
+  <section>
+    <h2>3. Download</h2>
+    <div class="row">
+      <button class="primary" id="dl">Download .xlsx</button>
+      <button id="share">Share / save file</button>
+      <button id="copy">Copy for Sheets</button>
+    </div>
+    <p class="hint">Amount and total are live formulas in the .xlsx. If Download does nothing in your editor's preview, use Share / save file, or Copy for Sheets and paste into Google Sheets or Excel. Opening the page in Chrome also works.</p>
+  </section>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let items = [];          // {name, qty, price}
+let printedSubtotal = null;
+
+const num = s => parseFloat(String(s).replace(/,/g, ''));
+const money = n => isNaN(n) ? '' : n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const round2 = n => Math.round(n * 100) / 100;
+
+// Fix common OCR slips inside a line: 64,00 -> 64.00
+function normalize(line){
+  return line.replace(/[×✕]/g,'x').replace(/(\d),(\d{2})(?!\d)/g,'$1.$2').trim();
+}
+
+function parseReceipt(text){
+  const lines = text.split(/\r?\n/).map(normalize).filter(Boolean);
+  const out = []; let sub = null; let lastName = '';
+  // qty x price [amount]
+  const qtyRe = /(\d+)\s*[xX]\s*(\d[\d,]*\.\d{2})(?:\s+(\d[\d,]*\.\d{2}))?/;
+  for (const line of lines){
+    const sm = line.match(/sub\s*total\D*(\d[\d,]*\.\d{2})/i) || line.match(/total\s*amt\s*due\D*(\d[\d,]*\.\d{2})/i);
+    if (sm){ if (sub === null) sub = num(sm[1]); if (/sub\s*total/i.test(line)) break; continue; }
+    const m = line.match(qtyRe);
+    if (m){
+      let name = line.slice(0, m.index).trim();       // name on same line as qty
+      if (!name) name = lastName;
+      out.push({name: cleanName(name), qty: parseInt(m[1],10), price: num(m[2])});
+      lastName = '';
+    } else if (/[A-Za-z]{3}/.test(line) && !/^(cashier|bagger|trans|invoice|min|ptu|s\/n|sales)/i.test(line)){
+      lastName = line;
+    }
+  }
+  return {items: out, subtotal: sub};
+}
+function cleanName(s){
+  return s.replace(/^\d{8,14}\s*/,'')          // leading barcode
+          .replace(/\s+[VvE]\s*$/,'')           // trailing VAT flag
+          .replace(/\s{2,}/g,' ').trim();
+}
+
+function render(){
+  const body = $('rows'); body.innerHTML = '';
+  items.forEach((it,i)=>{
+    const tr = document.createElement('tr'); tr.dataset.i = i;
+    tr.innerHTML = `
+      <td><input data-f="name" value="${esc(it.name)}" aria-label="Item name"></td>
+      <td style="width:70px"><input class="num" data-f="qty" inputmode="numeric" value="${it.qty}" aria-label="Quantity"></td>
+      <td style="width:100px"><input class="num" data-f="price" inputmode="decimal" value="${isNaN(it.price)?'':it.price.toFixed(2)}" aria-label="Price"></td>
+      <td class="amt"></td><td class="state"></td>
+      <td class="del"><button aria-label="Delete row" title="Delete row">&times;</button></td>`;
+    body.appendChild(tr);
+  });
+  $('empty').style.display = items.length ? 'none' : 'block';
+  refresh();
+}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;')}
+
+// Recompute amounts, flags and totals without rebuilding inputs (keeps focus).
+function refresh(){
+  let total = 0, qtyTotal = 0, flagged = 0;
+  [...$('rows').children].forEach((tr,i)=>{
+    const it = items[i]; const amt = round2(it.qty * it.price);
+    const bad = !it.name.trim() || !(it.qty > 0) || isNaN(it.price);
+    tr.querySelector('.amt').textContent = isNaN(amt) ? '' : money(amt);
+    tr.classList.toggle('flag', bad);
+    tr.querySelector('.state').innerHTML = bad ? '<span class="bad">Fix this row</span>' : '<span class="good">OK</span>';
+    if (bad) flagged++;
+    if (!isNaN(amt)) total += amt; if (it.qty > 0) qtyTotal += it.qty;
+  });
+  total = round2(total);
+  $('foot').innerHTML = items.length
+    ? `<tr><td>Total</td><td class="amt" style="text-align:right">${qtyTotal}</td><td></td><td class="amt">${money(total)}</td><td></td><td></td></tr>` : '';
+  let msg = '';
+  if (printedSubtotal !== null && items.length){
+    const diff = round2(total - printedSubtotal);
+    msg += diff === 0
+      ? `<div><span class="good">Total matches the receipt subtotal (${money(printedSubtotal)}).</span></div>`
+      : `<div><span class="bad">Total is ${money(total)} but the receipt says ${money(printedSubtotal)} (off by ${money(Math.abs(diff))}).</span> Check for a misread price, a missing item, or an extra row.</div>`;
+  }
+  if (flagged) msg += `<div><span class="bad">${flagged} row(s) need fixing.</span></div>`;
+  $('checks').innerHTML = msg;
+}
+
+$('rows').addEventListener('input', e=>{
+  const tr = e.target.closest('tr'); if (!tr) return;
+  const it = items[tr.dataset.i], f = e.target.dataset.f, v = e.target.value;
+  if (f === 'name') it.name = v;
+  if (f === 'qty') it.qty = parseInt(v,10);
+  if (f === 'price') it.price = num(v);
+  refresh();
+});
+$('rows').addEventListener('click', e=>{
+  const b = e.target.closest('.del button'); if (!b) return;
+  items.splice(+b.closest('tr').dataset.i, 1); render();
+});
+$('add').onclick = ()=>{ items.push({name:'',qty:1,price:NaN}); render(); $('rows').lastChild.querySelector('input').focus(); };
+
+function run(){
+  const r = parseReceipt($('raw').value);
+  items = r.items; printedSubtotal = r.subtotal; render();
+  $('status').textContent = items.length ? `Found ${items.length} items.` : 'No items found. Check that the text includes lines like "2 x 23.50".';
+}
+$('parse').onclick = run;
+$('raw').addEventListener('paste', ()=> setTimeout(run, 0));   // parse automatically on paste
+$('clear').onclick = ()=>{ $('raw').value=''; items=[]; printedSubtotal=null; $('status').textContent=''; render(); };
+
+// Photo OCR (fills the text box, then parses)
+$('photo').onchange = async e=>{
+  const file = e.target.files[0]; if (!file) return;
+  $('status').textContent = 'Reading photo… 0%';
+  try{
+    const res = await Tesseract.recognize(file, 'eng', {
+      logger: m => { if (m.status === 'recognizing text') $('status').textContent = `Reading photo… ${Math.round(m.progress*100)}%`; }
+    });
+    $('raw').value = res.data.text; run();
+  }catch(err){ $('status').textContent = 'Could not read the photo. Try the paste option.'; }
+  e.target.value = '';
+};
+
+// Export
+function buildWorkbook(){
+  const aoa = [['No.','Item','Qty','Price (Php)','Amount (Php)']];
+  items.forEach((it,i)=> aoa.push([i+1, it.name, it.qty, it.price, null]));
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  const last = items.length + 1;
+  items.forEach((it,i)=>{
+    const r = i + 2;
+    ws['D'+r].z = '#,##0.00';
+    ws['E'+r] = {t:'n', f:`C${r}*D${r}`, v: round2(it.qty*it.price), z:'#,##0.00'};
+  });
+  const t = last + 1;
+  const sumQty = items.reduce((a,b)=>a+b.qty,0), sumAmt = round2(items.reduce((a,b)=>a+b.qty*b.price,0));
+  ws['B'+t] = {t:'s', v:'TOTAL'};
+  ws['C'+t] = {t:'n', f:`SUM(C2:C${last})`, v:sumQty};
+  ws['E'+t] = {t:'n', f:`SUM(E2:E${last})`, v:sumAmt, z:'#,##0.00'};
+  ws['!ref'] = `A1:E${t}`;
+  ws['!cols'] = [{wch:6},{wch:30},{wch:8},{wch:14},{wch:15}];
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Receipt Items');
+  return wb;
+}
+function ready(){
+  if (!items.length){ $('status').textContent = 'Nothing to export yet.'; return false; }
+  if (typeof XLSX === 'undefined'){ $('status').textContent = 'Excel library did not load (needs internet). Use Copy for Sheets.'; return false; }
+  return true;
+}
+$('dl').onclick = ()=>{
+  if (!ready()) return;
+  try{ XLSX.writeFile(buildWorkbook(), 'receipt_items.xlsx'); $('status').textContent = 'If no file appeared, use Share / save file or Copy for Sheets.'; }
+  catch(e){ $('status').textContent = 'Download is blocked here. Use Share / save file or Copy for Sheets.'; }
+};
+$('share').onclick = async ()=>{
+  if (!ready()) return;
+  const bytes = XLSX.write(buildWorkbook(), {bookType:'xlsx', type:'array'});
+  const file = new File([bytes], 'receipt_items.xlsx', {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+  if (navigator.canShare && navigator.canShare({files:[file]})){
+    try{ await navigator.share({files:[file], title:'Receipt items'}); return; }catch(e){ if (e.name === 'AbortError') return; }
+  }
+  $('status').textContent = 'Sharing files is not supported here. Use Copy for Sheets, or open the page in Chrome.';
+};
+$('copy').onclick = async ()=>{
+  if (!items.length){ $('status').textContent = 'Nothing to copy yet.'; return; }
+  const tsv = ['Item\tQty\tPrice\tAmount'].concat(items.map(it=>[it.name,it.qty,it.price,round2(it.qty*it.price)].join('\t'))).join('\n');
+  let ok = false;
+  try{ await navigator.clipboard.writeText(tsv); ok = true; }catch(e){}
+  if (!ok){
+    const ta = document.createElement('textarea'); ta.value = tsv; document.body.appendChild(ta); ta.select();
+    try{ ok = document.execCommand('copy'); }catch(e){} ta.remove();
+  }
+  $('status').textContent = ok ? 'Copied. Paste into cell A1 of Google Sheets or Excel.' : 'Copy failed. Open the page in Chrome and try again.';
+};
+render();
+</script>
+</body>
+</html>
